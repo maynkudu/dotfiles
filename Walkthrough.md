@@ -337,6 +337,40 @@ dotfiles integration. Put machine-specific shell overrides there. The shared
 configuration leaves standard command names such as `cd`, `cat`, and `grep`
 intact and does not add an alias for `codex`.
 
+## Linked repositories
+
+These have their own GitHub repositories and are linked here as Git submodules:
+
+- [kudu](https://github.com/maynkudu/kudu), the SSH manager
+- [updateall](https://github.com/maynkudu/updateall), the system updater
+- [vesper-sddm-theme](https://github.com/maynkudu/vesper-sddm-theme), the login screen theme
+
+`python3 bin/setup --tools` downloads them into `repos/` and links the `kudu` and
+`updateall` commands. It does not install the login theme, which needs root. Follow
+`repos/vesper-sddm-theme/README.md` for that.
+
+After pushing a change to one of them, move this repository to the new version, then commit it:
+
+```bash
+git submodule update --remote repos/kudu
+git add repos/kudu
+```
+
+## Updating everything
+
+`updateall` checks pacman, the AUR, Flatpak, npm, Bun, Rust, cargo, uv, the Android
+SDK, Git checkouts, Caelestia, and firmware, then installs what you select. Tools that
+are not installed are hidden. It needs `python-rich`. `~/.config/updateall/config.toml` lists
+the npm tools to leave alone, so keep it in step with `setup.toml`. `updateall --check` only lists updates, and `updateall -y` skips the picker.
+
+## SSH servers and keys
+
+`kudu` adds, edits, removes, tests, and connects to the servers in `~/.ssh/config`. Press `?`
+inside it for every shortcut. It rewrites only the lines you change and keeps the previous
+version as `~/.ssh/config.kudu-backup`. It signs in to GitHub and GitLab profiles when it
+opens, to show which account each key belongs to. It needs `python-rich`. `~/.ssh` is not part
+of this repository, so copy it separately to a new PC.
+
 ## Installed tools and their roles
 
 [setup.toml](setup.toml) selects these npm packages for commands that are missing:

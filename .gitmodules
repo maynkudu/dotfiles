@@ -1,0 +1,10 @@
+[submodule "repos/kudu"]
+	path = repos/kudu
+	url = https://github.com/maynkudu/kudu.git
+[submodule "repos/updateall"]
+	path = repos/updateall
+	url = https://github.com/maynkudu/updateall.git
+[submodule "repos/vesper-sddm-theme"]
+	path = repos/vesper-sddm-theme
+	url = https://github.com/maynkudu/vesper-sddm-theme.git
+	shallow = true

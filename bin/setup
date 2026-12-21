@@ -81,6 +81,9 @@ def main():
         link(ROOT / 'bin/dotfiles-health', home / '.local/bin/dotfiles-health')
 
     if 'tools' in phases:
+        # bin/kudu and bin/updateall point into these submodules.
+        if (ROOT / '.git').exists():
+            run(['git', '-C', ROOT, 'submodule', 'update', '--init'])
         # Use Sharp's bundled libvips rather than compiling against Arch's copy.
         env['SHARP_IGNORE_GLOBAL_LIBVIPS'] = '1'
         missing = [package for binary, package in cfg['npm'].items()
@@ -166,7 +169,7 @@ def main():
                     wrapper.chmod(0o755)
         else:
             print(f'keep existing {wrapper}')
-        for command in ('blank', 'usage', 'codex-check', 'git-user'):
+        for command in ('blank', 'usage', 'codex-check', 'git-user', 'updateall', 'kudu'):
             link(ROOT / 'bin' / command, home / '.local/bin' / command)
 
     if 'skills' in phases:

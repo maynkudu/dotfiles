@@ -212,6 +212,7 @@ before updating. Configure checks in `[updates]` in `setup.toml`, or set
 
 | Path | Purpose |
 | --- | --- |
+| `repos/` | Submodules for `kudu`, `updateall`, and `vesper-sddm-theme`; see the [walkthrough](Walkthrough.md#linked-repositories) |
 | `setup.toml`, `bin/setup`, `bin/doctor`, `bin/dotfiles-update` | Default targets, installation, health checks, update notices |
 | `bin/agent_profiles.py` | Shared discovery for default, matching, and environment-selected agent profiles |
 | `tools/workflow/`, `bin/agent-*` | Private checkpoints, owned server lifecycle, workflow checks and fixtures |
