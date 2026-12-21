@@ -271,5 +271,41 @@ class CodexCheckTests(unittest.TestCase):
         self.assertEqual(result.error, "IncompleteRead")
 
 
+    def picker(self):
+        provider = codex_check.Provider(
+            profile="router", name="Gateway", base_url="https://router.example/v1", wire_api="responses",
+            env_key=None, static_token="sample-key", model_ids=("gpt-one", "gpt-two", "other"),
+            is_default=True, default_model="gpt-one",
+        )
+        picker = codex_check.Picker([provider], "hi", 5)
+        self.addCleanup(picker.pool.shutdown)
+        return picker
+
+    def test_picker_selects_defaults_and_never_checks_models_hidden_by_search(self):
+        picker = self.picker()
+        self.assertEqual([m.name for m in picker.chosen], ["gpt-one"])
+        for key in ("/", *"two", "\r"):
+            picker.press(key)
+        with patch.object(picker, "start") as start:
+            picker.render()
+            picker.press("down")
+            picker.press("\r")
+        self.assertEqual([m.name for m in start.call_args.args[0]], ["gpt-two"])
+
+    def test_picker_escape_stops_models_that_were_not_sent(self):
+        picker = self.picker()
+        first, second, third = picker.models
+        first.state, second.state, third.state = "waiting", "waiting", "waiting"
+
+        def probe(*_args):
+            picker.press("\x1b")
+            return codex_check.CheckResult(True, 200, 0.1)
+
+        with patch.object(codex_check, "probe_model", side_effect=probe) as sent:
+            codex_check.check_in_turn(picker.models, "hi", 5)
+        self.assertEqual(sent.call_count, 1)
+        self.assertEqual([m.state for m in picker.models], ["done", "idle", "idle"])
+
+
 if __name__ == "__main__":
     unittest.main()

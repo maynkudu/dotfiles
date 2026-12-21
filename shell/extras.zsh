@@ -214,6 +214,7 @@ Small commands
   reload         restart zsh          path           list PATH entries
   updateall      update everything    updateall -c   only list updates
   kudu           SSH servers, keys    kudu -l        list servers
+  codex-check    test Codex models    codex-check -a print every result
 
 At the end of a command
   G text  filter    C  copy    L  pager    H  first lines    F  fuzzy filter

@@ -1,25 +1,45 @@
-#!/usr/bin/env python3
-"""Check API-backed models configured in local Codex profiles."""
+#!/usr/bin/python3
+"""Check which models in your Codex profiles answer.
+
+Run it alone to pick models on screen. Give it a model or provider, or use --all,
+to print results instead. A check sends one short prompt to each model.
+"""
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import cache
 from http.client import HTTPException
 import json
 import math
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
+import termios
+import threading
 import time
 import tomllib
+import tty
 from shutil import which
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+
+try:
+    from rich.console import Console, Group
+    from rich.live import Live
+    from rich.padding import Padding
+    from rich.table import Table
+    from rich.text import Text
+except ImportError:
+    sys.exit("codex-check needs python-rich. Install it with: sudo pacman -S python-rich")
 
 
 DEFAULT_PROMPT = "hi"
@@ -27,6 +47,7 @@ TIMEOUT_SECONDS = 90
 USER_AGENT = "codex-check/1.0"
 SKIP_PREFIXES = ("gpt-image-", "dall-e", "whisper", "tts-", "text-embedding")
 KEYRING_SERVICES = {"XINGCHI_ASTRA_API_KEY": "codex-xingchi-astra"}
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
@@ -42,6 +63,7 @@ class Provider:
     model_ids: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
     is_default: bool = False
+    default_model: str | None = None
 
     @property
     def label(self) -> str:
@@ -142,10 +164,12 @@ def discover_providers(home: Path | None = None) -> list[Provider]:
                 model_ids=models if is_default else (),
                 aliases=aliases,
                 is_default=is_default,
+                default_model=config.get("model") if is_default else None,
             ))
     return providers
 
 
+@cache  # Reading a key can start fish or open the keyring, so do it once per provider.
 def resolve_token(provider: Provider) -> str:
     if provider.static_token:
         return provider.static_token
@@ -444,11 +468,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="codex-check",
         description="Check API-backed models configured in local Codex profiles.",
-        epilog='Examples: codex-check | codex-check gpt-6.1-sol jarvis "hi" | codex-check aval xingchi',
+        epilog='Examples: codex-check | codex-check --all | codex-check gpt-6.1-sol jarvis "hi" | codex-check aval xingchi',
     )
-    parser.add_argument("model_arg", nargs="?", help="model name; omitted to check all")
+    parser.add_argument("model_arg", nargs="?", help="model name")
     parser.add_argument("provider_arg", nargs="?", help="provider or aggregator name")
     parser.add_argument("prompt_arg", nargs="?", help="prompt text, default: hi")
+    parser.add_argument("-a", "--all", action="store_true", help="check every configured model and print the results")
     parser.add_argument("--model", dest="model_option", help="model name")
     parser.add_argument("--provider", dest="provider_option", help="provider or aggregator name")
     parser.add_argument("--prompt", dest="prompt_option", help="prompt text")
@@ -475,42 +500,356 @@ def select_providers(providers: list[Provider], query: str | None) -> list[Provi
     return selected
 
 
+# --- Drawing ------------------------------------------------------------------
+
+def palette() -> dict[str, str]:
+    """Caelestia's current colors, or the terminal's own when they are unavailable."""
+    try:
+        c = json.loads((Path.home() / ".local/state/caelestia/scheme.json").read_text())["colours"]
+        return {"accent": f'#{c["primary"]}', "text": f'#{c["onSurface"]}', "dim": f'#{c["onSurfaceVariant"]}',
+                "faint": f'#{c["outline"]}', "bad": f'#{c["error"]}'}
+    except (OSError, ValueError, KeyError):
+        return {"accent": "magenta", "text": "default", "dim": "bright_black", "faint": "bright_black", "bad": "red"}
+
+
+C = palette()
+console = Console(highlight=False)
+
+
+def plural(count: int, word: str = "model") -> str:
+    return f'{count} {word}{"" if count == 1 else "s"}'
+
+
+def short_error(result: CheckResult) -> str:
+    if result.status and result.status >= 400:
+        return f"HTTP {result.status}"
+    error = result.error or ""
+    return "Timed out" if error.startswith("timed out") else "No connection" if error.startswith("connection") else "Failed"
+
+
+# --- Checking -----------------------------------------------------------------
+
+@dataclass(eq=False)
+class Model:
+    provider: Provider
+    name: str
+    state: str = "idle"  # idle, waiting, checking, done
+    selected: bool = False
+    result: CheckResult | None = None
+
+
+@dataclass(eq=False)
+class Section:
+    """One provider and its models. `error` explains why its live model list could not load."""
+    provider: Provider
+    models: list[Model]
+    loading: bool = False
+    note: str = ""
+    error: str = ""
+
+
+def check_in_turn(models: Iterable[Model], prompt: str, timeout: float,
+                  finished: Callable[[Model], None] = lambda model: None) -> None:
+    """Check one provider's models one at a time, which avoids tripping its rate limit."""
+    for model in models:
+        if model.state != "waiting":
+            continue  # Stopped before its turn.
+        model.state = "checking"
+        try:
+            model.result = probe_model(model.provider, model.name, prompt, timeout)
+        except Exception as error:  # A surprise from one model must not stop the others.
+            model.result = CheckResult(False, None, 0, type(error).__name__)
+        model.state = "done"
+        finished(model)
+
+
+def by_provider(models: Iterable[Model]) -> list[list[Model]]:
+    groups: dict[str, list[Model]] = {}
+    for model in models:
+        groups.setdefault(model.provider.label, []).append(model)
+    return list(groups.values())
+
+
+# --- The screen ---------------------------------------------------------------
+
+class Picker:
+    """Choose models, check them, and read what went wrong."""
+
+    def __init__(self, providers: list[Provider], prompt: str, timeout: float):
+        self.sections = [Section(p, [Model(p, name, selected=name == p.default_model) for name in p.model_ids])
+                         for p in providers]
+        self.prompt, self.timeout = prompt, timeout
+        self.pool = ThreadPoolExecutor(max(1, len(providers) * 2), thread_name_prefix="check")
+        self.search, self.typing = "", False
+        self.message = ""
+        self.cursor = 0
+        self.cursor = next((i for i, row in enumerate(self.rows) if isinstance(row, Model) and row.selected),
+                           min(1, len(self.rows) - 1))
+
+    @property
+    def models(self) -> list[Model]:
+        return [m for s in self.sections for m in s.models]
+
+    @property
+    def busy(self) -> bool:
+        return any(m.state in ("waiting", "checking") for m in self.models)
+
+    @property
+    def rows(self) -> list[Section | Model]:
+        """Everything the cursor can reach. A search hides providers without a match."""
+        found: list[Section | Model] = []
+        for section in self.sections:
+            terms = self.search.casefold().split()
+            models = [m for m in section.models
+                      if all(t in f"{section.provider.profile} {m.name}".casefold() for t in terms)]
+            if models or not terms:
+                found += [section, *models]
+        return found
+
+    @property
+    def chosen(self) -> list[Model]:
+        """Selected models that are on the screen. A search never checks what it hides."""
+        return [row for row in self.rows if isinstance(row, Model) and row.selected]
+
+    def under(self, row: Section | Model) -> list[Model]:
+        """The model itself, or the models shown below a provider heading."""
+        return [row] if isinstance(row, Model) else [m for m in self.rows if isinstance(m, Model) and m in row.models]
+
+    def title(self) -> str:
+        done = [m for m in self.models if m.state == "done" and m.result]
+        if self.busy:
+            left = sum(m.state in ("waiting", "checking") for m in self.models)
+            return f"Checking, {plural(left)} left"
+        if done:
+            return f"{sum(m.result.ok for m in done if m.result)} of {plural(len(done))} answered"
+        return f'{plural(len(self.models))} in {plural(len(self.sections), "provider")}'
+
+    def draw_row(self, row: Section | Model, focused: bool) -> tuple[Text, Text, Text]:
+        pointer = Text("›" if focused else " ", C["accent"])
+        if isinstance(row, Section):
+            status = Text("Loading list", C["faint"]) if row.loading else \
+                Text("Could not load list", C["bad"]) if row.error else Text(row.note or plural(len(row.models)), C["faint"])
+            return pointer, Text(row.provider.profile, f'bold {C["text"] if focused else C["dim"]}'), status
+        mark = Text("●" if row.selected else "○", C["accent"] if row.selected else C["faint"])
+        status = Text("Default", C["faint"]) if row.name == row.provider.default_model else Text()
+        if row.state == "waiting":
+            status = Text("Waiting", C["faint"])
+        elif row.state == "checking":
+            mark = Text(SPIN[int(time.time() * 12) % len(SPIN)], C["accent"])
+            status = Text("Checking", C["dim"])
+        elif row.result:
+            # The mark keeps showing the selection, so a finished check can be repeated.
+            status = Text(f"✓ {row.result.elapsed:.1f}s", C["accent"]) if row.result.ok else \
+                Text(f"! {short_error(row.result)}", C["bad"])
+        name = Text(row.name, f'bold {C["text"]}' if focused else C["text"] if row.selected else C["dim"])
+        return pointer, mark + Text(" ") + name, status
+
+    def details(self, row: Section | Model) -> Text:
+        if isinstance(row, Section):
+            host = urlparse(row.provider.base_url).netloc
+            return Text(row.error, C["bad"]) if row.error else Text(host, C["dim"])
+        if row.state == "done" and row.result and not row.result.ok:
+            return Text(row.result.error or "The request failed.", C["bad"])
+        return Text()
+
+    def footer(self) -> Text:
+        if self.typing:
+            return Text.assemble(("Search  ", C["dim"]), (self.search, C["text"]), (" ", f'reverse {C["accent"]}'),
+                                 ("    enter  done    esc  clear", C["faint"]))
+        if self.message:
+            return Text(self.message, C["accent"])
+        chosen = len(self.chosen)
+        keys = [("esc", "stop"), ("↑↓", "move"), ("q", "quit")] if self.busy else \
+            [("enter", f"check {chosen}" if chosen else "check this"), ("space", "select"), ("a", "all shown"),
+             ("esc", "clear search"), ("q", "quit")] if self.search else \
+            [("enter", f"check {chosen}" if chosen else "check this"), ("space", "select"), ("a", "all"),
+             ("/", "search"), ("l", "live list"), ("q", "quit")]
+        text = Text(no_wrap=True)
+        for i, (key, label) in enumerate(keys):
+            part = f"{key}  {label}    "
+            if len(text) + len(part.rstrip()) > console.width - 6:
+                break
+            text.append(part, C["faint"] if i else C["accent"])
+        return text
+
+    def render(self) -> Padding:
+        rows = self.rows
+        self.cursor = max(0, min(self.cursor, len(rows) - 1))
+        detail = self.details(rows[self.cursor]) if rows else Text("Nothing matches.", C["dim"])
+        lines = detail.wrap(console, max(10, console.width - 6))[:4] if detail else []
+        room = max(1, console.height - 6 - (len(lines) + 1 if lines else 0))
+        first = max(0, min(self.cursor - room // 2, len(rows) - room))
+        table = Table.grid(padding=(0, 2))
+        table.add_column(no_wrap=True, min_width=1)
+        table.add_column(no_wrap=True, overflow="ellipsis", min_width=min(24, console.width // 2))
+        table.add_column(no_wrap=True, overflow="ellipsis")
+        for i, row in enumerate(rows[first:first + room], first):
+            table.add_row(*self.draw_row(row, i == self.cursor))
+        parts: list[Text | Table] = [Text(self.title(), f'bold {C["accent"]}'), Text(), table, Text()]
+        if lines:
+            parts += [*lines, Text()]
+        return Padding(Group(*parts, self.footer()), (1, 3, 0, 3))
+
+    def start(self, chosen: list[Model]) -> None:
+        for model in chosen:
+            model.state, model.result = "waiting", None
+        for group in by_provider(chosen):
+            self.pool.submit(check_in_turn, group, self.prompt, self.timeout)
+
+    def load(self, section: Section) -> None:
+        """Add the models the provider offers now. Listing them does not use a prompt."""
+        result, names = fetch_available_models(section.provider, self.timeout)
+        known = {m.name for m in section.models}
+        new = [name for name in names if name not in known and not name.startswith(SKIP_PREFIXES)]
+        section.error = "" if result.ok else result.error or "The request failed."
+        section.note = f'{plural(len(section.models) + len(new))}, {len(new) or "none"} new'
+        section.models = section.models + [Model(section.provider, name) for name in new]
+        section.loading = False
+
+    def press(self, key: str) -> bool:
+        """Apply one key. Returns False when the screen should close."""
+        rows, self.message = self.rows, ""
+        if key == "\x03":
+            return False
+        if key in ("up", "down", "pageup", "pagedown") and rows:
+            step = {"up": -1, "down": 1, "pageup": -10, "pagedown": 10}[key]
+            self.cursor = (self.cursor + step) % len(rows) if abs(step) == 1 else self.cursor + step
+        elif self.typing:
+            if key in ("\r", "\x1b"):
+                self.typing = False
+                self.search = self.search.strip() if key == "\r" else ""
+            elif key in ("\x7f", "\x08"):
+                self.search = self.search[:-1]
+            elif len(key) == 1 and key.isprintable():
+                self.search += key
+        elif key == "q":
+            return False
+        elif key == "\x1b":
+            if self.busy:
+                for model in self.models:
+                    if model.state == "waiting":
+                        model.state = "idle"
+                self.message = "Stopping after the requests already sent."
+            elif self.search:
+                self.search = ""
+            else:
+                return False
+        elif not rows:
+            return True
+        elif key == "/":
+            self.typing = True
+        elif key in ("k", "j"):
+            return self.press({"k": "up", "j": "down"}[key])
+        elif key in (" ", "a"):
+            row = rows[self.cursor]
+            group = self.under(row)
+            if key == "a":
+                group = [r for r in rows if isinstance(r, Model)]
+            turn_on = not all(m.selected for m in group)
+            for model in group:
+                model.selected = turn_on
+        elif key == "l":
+            row = rows[self.cursor]
+            section = row if isinstance(row, Section) else next(s for s in self.sections if row in s.models)
+            if not section.loading:
+                section.loading, section.error = True, ""
+                self.pool.submit(self.load, section)
+        elif key == "\r" and not self.busy:
+            row = rows[self.cursor]
+            self.start(self.chosen or self.under(row))
+        return True
+
+    def run(self) -> None:
+        fd, old = sys.stdin.fileno(), termios.tcgetattr(sys.stdin)
+        arrows = {"\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down",
+                  "\x1b[5~": "pageup", "\x1b[6~": "pagedown"}
+        try:
+            tty.setcbreak(fd)
+            with Live(self.render(), console=console, screen=True, auto_refresh=False) as live:
+                while True:
+                    live.update(self.render(), refresh=True)
+                    if not select.select([fd], [], [], 0.08)[0]:
+                        continue
+                    data = os.read(fd, 1024).decode(errors="ignore").replace("\n", "\r")
+                    for key in re.findall(r"\x1b(?:\[[0-9;]*[A-Za-z~]|O[A-Z])|.", data, re.S):
+                        if not self.press(arrows.get(key, key)):
+                            return
+        except KeyboardInterrupt:
+            return
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+# --- Printed results ----------------------------------------------------------
+
+def select_providers(providers: list[Provider], query: str | None) -> list[Provider]:
+    selected = [provider for provider in providers if query is None or provider.matches(query)]
+    if query and not selected:
+        raise ValueError(f"no API provider matched {query!r}")
+    return selected
+
+
 def run_aval(providers: list[Provider], provider_filter: str | None, timeout: float = TIMEOUT_SECONDS) -> int:
     selected = select_providers(providers, provider_filter)
-    failed = False
-    for provider in selected:
-        result, models = fetch_available_models(provider, timeout)
-        if result.ok:
-            print(f"[OK] {provider.label}: {len(models)} models, HTTP {result.status}")
-            for model in models:
-                print(f"  {model}")
-        else:
-            failed = True
-            print(f"[FAIL] {provider.label}: {result.error or 'request failed'}", file=sys.stderr)
-    return 1 if failed else 0
+    with ThreadPoolExecutor(len(selected)) as pool:
+        found = list(pool.map(lambda p: fetch_available_models(p, timeout), selected))
+    for provider, (result, models) in zip(selected, found):
+        text = Text(provider.label, f'bold {C["accent"]}')
+        text.append(f"  {plural(len(models))}" if result.ok else f'  {result.error or "The request failed."}',
+                    C["faint"] if result.ok else C["bad"])
+        console.print(text, soft_wrap=True)
+        for model in models:
+            console.print(f"  {model}", markup=False, soft_wrap=True)
+    return 0 if all(result.ok for result, _ in found) else 1
 
 
 def run_checks(providers: list[Provider], model_filter: str | None, provider_filter: str | None, prompt: str, timeout: float = TIMEOUT_SECONDS) -> int:
+    """Check providers side by side and print each result as it arrives."""
     selected = select_providers([provider for provider in providers if provider.is_default], provider_filter)
-    targets = [(provider, model) for provider in selected for model in provider.model_ids]
-    if model_filter:
-        targets = [(provider, model) for provider, model in targets if model.casefold() == model_filter.casefold()]
-        if not targets:
-            raise ValueError(f"no configured API model matched {model_filter!r}")
-    if not targets:
+    models = [Model(provider, name, "waiting") for provider in selected for name in provider.model_ids
+              if not model_filter or name.casefold() == model_filter.casefold()]
+    if not models and model_filter:
+        raise ValueError(f"no configured API model matched {model_filter!r}")
+    if not models:
         raise ValueError("no configured API models found; run codex-check aval to inspect provider catalogs")
+    labels = max(len(m.provider.label) for m in models)
+    names = max(len(m.name) for m in models)
+    lock = threading.Lock()
 
-    failed = False
-    for provider, model in targets:
-        result = probe_model(provider, model, prompt, timeout)
-        timing = f"{result.elapsed:.1f}s"
-        if result.ok:
-            print(f"[OK] {provider.label} {model}: completed text response, HTTP {result.status}, {timing}", flush=True)
-        else:
-            failed = True
-            suffix = f"HTTP {result.status}, " if result.status and not (result.error or "").startswith(f"HTTP {result.status}") else ""
-            print(f"[FAIL] {provider.label} {model}: {suffix}{result.error or 'request failed'}, {timing}", file=sys.stderr, flush=True)
-    return 1 if failed else 0
+    def show(model: Model) -> None:
+        result = model.result
+        if result is None:
+            return
+        line = Text.assemble(("✓ " if result.ok else "! ", C["accent"] if result.ok else C["bad"]),
+                             (model.provider.label.ljust(labels) + "  ", C["dim"]),
+                             (model.name.ljust(names) + "  ", C["text"]), (f"{result.elapsed:.1f}s", C["faint"]))
+        if not result.ok:
+            line.append(f'  {result.error or "The request failed."}', C["bad"])
+        with lock:
+            console.print(line, soft_wrap=True)
+
+    groups = by_provider(models)
+    pool = ThreadPoolExecutor(len(groups))
+    try:
+        with console.status(Text(f"Checking {plural(len(models))}", C["dim"]), spinner_style=C["accent"]):
+            list(pool.map(lambda group: check_in_turn(group, prompt, timeout, show), groups))
+    except KeyboardInterrupt:
+        for model in models:
+            model.state = "done"  # Nothing else is sent.
+        pool.shutdown(wait=False, cancel_futures=True)
+        console.print(Text("Stopped.", C["bad"]))
+        leave_now(130)
+    good = sum(bool(m.result and m.result.ok) for m in models)
+    if len(models) > 1:
+        console.print(Text(f"\n{good} of {plural(len(models))} answered", f'bold {C["accent"]}'))
+    return 0 if good == len(models) else 1
+
+
+def leave_now(code: int) -> None:
+    """Requests run in threads. Leave without waiting for slow ones."""
+    sys.stdout.flush()
+    os._exit(code)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -521,7 +860,11 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("no API-backed Codex providers found in ~/.codex-* profiles")
         if args.command == "aval":
             return run_aval(providers, args.provider, args.timeout)
-        return run_checks(providers, args.model, args.provider, args.prompt, args.timeout)
+        if args.all or args.model or args.provider or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return run_checks(providers, args.model, args.provider, args.prompt, args.timeout)
+        Picker(providers, args.prompt, args.timeout).run()
+        leave_now(0)
+        return 0
     except ValueError as error:
         print(f"codex-check: {error}", file=sys.stderr)
         return 2

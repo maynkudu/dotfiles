@@ -165,11 +165,15 @@ saves necessary private handoffs for an explicit source session/worktree.
 launches and releases only current ownership when work is finished.
 `agent-workflow-eval` checks deterministic workflow contracts.
 
-`codex-check` sends a short prompt to each model in configured API-backed Codex
-profiles. It skips OAuth-only profiles and defaults to `hi`. Use
-`codex-check MODEL PROVIDER "prompt"` to narrow a check, or
-`codex-check aval [PROVIDER]` to list models from each provider's `/models`
-endpoint. It reads credentials at runtime and never prints or stores them.
+`codex-check` opens a list of the models in your API-backed Codex profiles. Each
+profile's default model is selected. Press Enter to send a short prompt to the selected
+models, and move to a failed one to read its error. `l` adds the models a provider lists
+now. It skips OAuth-only profiles. It reads credentials at runtime and never prints or
+stores them. It needs `python-rich`.
+`codex-check --all` prints every result instead, and so does piping the command.
+`codex-check MODEL PROVIDER "prompt"` narrows a check, and `codex-check aval [PROVIDER]`
+prints each provider's `/models` list. Providers are checked side by side, one model at a
+time each.
 Probes use streaming requests and require a completed text response. Failures
 include the provider's error code and message with credentials removed. The
 request timeout defaults to 90 seconds; use `--timeout SECONDS` to change it.
@@ -179,6 +183,7 @@ because of quota, account restrictions, or provider outages.
 
 ```bash
 codex-check
+codex-check --all
 codex-check gpt-6.1-sol jarvis "hi"
 codex-check aval xingchi
 ```
