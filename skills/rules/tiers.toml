@@ -21,6 +21,7 @@ agent = "claude"
 core = ["dotfiles-rules", "mannered-prose", "about-me", "unslop", "aryan-voice", "direction-first", "fidelity-first", "read-before-edit"]
 shared = [
   "vps",
+  "visual-reports",
   "ui-verification",
   "documents",
   "argent",
@@ -39,6 +40,7 @@ agent = "codex"
 core = ["dotfiles-rules", "mannered-prose", "about-me", "unslop", "aryan-voice", "direction-first", "fidelity-first", "read-before-edit"]
 shared = [
   "vps",
+  "visual-reports",
   "ui-verification",
   "documents",
   "argent",
@@ -59,7 +61,7 @@ shared = [
 [grok]
 agent = "grok"
 core = ["dotfiles-rules", "about-me", "unslop", "aryan-voice", "direction-first"]
-shared = ["vps", "portless", "webreel", "feature-commits"]
+shared = ["vps", "visual-reports", "portless", "webreel", "feature-commits"]
 
 # pi (@earendil-works/pi-coding-agent) reads ~/.pi/agent/AGENTS.md as its global
 # layer. Same ruleset as codex: both are terminal coding agents and pi's default
@@ -73,6 +75,7 @@ agent = "pi"
 core = ["dotfiles-rules", "mannered-prose", "about-me", "unslop", "aryan-voice", "direction-first", "fidelity-first", "read-before-edit"]
 shared = [
   "vps",
+  "visual-reports",
   "ui-verification",
   "documents",
   "argent",
@@ -96,6 +99,7 @@ agent = "opencode"
 core = ["dotfiles-rules", "mannered-prose", "about-me", "unslop", "aryan-voice", "direction-first", "fidelity-first", "read-before-edit"]
 shared = [
   "vps",
+  "visual-reports",
   "ui-verification",
   "documents",
   "argent",
