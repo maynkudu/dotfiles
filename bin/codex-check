@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Check API-backed models configured in local Codex profiles."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from http.client import HTTPException
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import tomllib
+from shutil import which
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+
+DEFAULT_PROMPT = "hi"
+TIMEOUT_SECONDS = 90
+USER_AGENT = "codex-check/1.0"
+SKIP_PREFIXES = ("gpt-image-", "dall-e", "whisper", "tts-", "text-embedding")
+KEYRING_SERVICES = {"XINGCHI_ASTRA_API_KEY": "codex-xingchi-astra"}
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+@dataclass(frozen=True)
+class Provider:
+    profile: str
+    name: str
+    base_url: str
+    wire_api: str
+    env_key: str | None
+    static_token: str | None = field(default=None, repr=False)
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    model_ids: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
+    is_default: bool = False
+
+    @property
+    def label(self) -> str:
+        return f"{self.profile}/{self.name}"
+
+    def matches(self, query: str) -> bool:
+        normalized = query.casefold()
+        return any(normalized in alias.casefold() for alias in self.aliases)
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    ok: bool
+    status: int | None
+    elapsed: float
+    error: str | None = None
+
+
+def profile_name(directory: Path) -> str:
+    name = directory.name
+    return name[7:] if name.startswith(".codex-") else "codex"
+
+
+def model_ids_for(directory: Path, config: dict[str, Any]) -> tuple[str, ...]:
+    catalog = Path(config.get("model_catalog_json", directory / "models.json")).expanduser()
+    if not catalog.is_absolute():
+        catalog = directory / catalog
+    found: list[str] = []
+    if catalog.is_file():
+        try:
+            entries = json.loads(catalog.read_text()).get("models", [])
+        except (OSError, json.JSONDecodeError, AttributeError):
+            entries = []
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                slug = entry.get("slug") or entry.get("id")
+                if isinstance(slug, str) and slug and not slug.startswith(SKIP_PREFIXES):
+                    found.append(slug)
+    for key in ("model", "review_model"):
+        value = config.get(key)
+        if isinstance(value, str) and value and not value.startswith(SKIP_PREFIXES):
+            found.append(value)
+    return tuple(dict.fromkeys(found))
+
+
+def discover_providers(home: Path | None = None) -> list[Provider]:
+    root = home or Path.home()
+    directories = {path.resolve() for path in root.glob(".codex*") if path.is_dir()}
+    custom_home = os.environ.get("CODEX_HOME") if home is None else None
+    if custom_home:
+        path = Path(custom_home).expanduser()
+        if path.is_dir():
+            directories.add(path.resolve())
+
+    providers: list[Provider] = []
+    for directory in sorted(directories):
+        config_path = directory / "config.toml"
+        if not config_path.is_file():
+            continue
+        try:
+            config = tomllib.loads(config_path.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            print(f"warning: {directory.name}: invalid config ({type(error).__name__})", file=sys.stderr)
+            continue
+
+        default_name = config.get("model_provider")
+        blocks = config.get("model_providers", {})
+        if not isinstance(blocks, dict):
+            continue
+        models = model_ids_for(directory, config)
+
+        for provider_name, block in blocks.items():
+            if not isinstance(block, dict):
+                continue
+            base_url = block.get("base_url")
+            env_key = block.get("env_key")
+            static_token = block.get("experimental_bearer_token")
+            if not isinstance(base_url, str) or not base_url.strip():
+                continue
+            if not ((isinstance(env_key, str) and env_key) or (isinstance(static_token, str) and static_token)):
+                continue
+
+            host = urlparse(base_url).hostname or ""
+            aliases = tuple(filter(None, (profile_name(directory), str(provider_name), host, directory.name)))
+            raw_headers = block.get("http_headers", {})
+            headers = tuple((str(key), str(value)) for key, value in raw_headers.items()) if isinstance(raw_headers, dict) else ()
+            is_default = provider_name == default_name
+            providers.append(Provider(
+                profile=profile_name(directory),
+                name=str(provider_name),
+                base_url=base_url.rstrip("/"),
+                wire_api=str(block.get("wire_api", "responses")).casefold(),
+                env_key=env_key if isinstance(env_key, str) else None,
+                static_token=static_token if isinstance(static_token, str) else None,
+                headers=headers,
+                model_ids=models if is_default else (),
+                aliases=aliases,
+                is_default=is_default,
+            ))
+    return providers
+
+
+def resolve_token(provider: Provider) -> str:
+    if provider.static_token:
+        return provider.static_token
+    env_key = provider.env_key
+    if not env_key or not ENV_NAME.fullmatch(env_key):
+        raise RuntimeError("provider has no usable API key source")
+
+    value = os.environ.get(env_key, "").strip()
+    if value:
+        return value
+
+    if which("fish"):
+        result = subprocess.run(
+            ["fish", "-lc", f"printf '%s' ${env_key}"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        value = result.stdout.strip()
+        if value:
+            return value
+
+    service = KEYRING_SERVICES.get(env_key)
+    if service and which("secret-tool"):
+        result = subprocess.run(
+            ["secret-tool", "lookup", "service", service, "account", os.environ.get("USER", "")],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        value = result.stdout.strip()
+        if value:
+            return value
+    raise RuntimeError(f"missing credential for env key {env_key}")
+
+
+def request_headers(provider: Provider, token: str) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        "originator": "codex_cli_rs",
+    }
+    headers.update(dict(provider.headers))
+    return headers
+
+
+def api_error(payload: dict[str, Any]) -> str:
+    error = payload.get("error") or payload
+    if isinstance(error, str):
+        return error
+    if isinstance(error, dict):
+        code = error.get("code") or error.get("type")
+        message = error.get("message")
+        return ": ".join(str(part) for part in (code, message) if part) or "provider returned an API error"
+    return "provider returned an API error"
+
+
+def safe_message(message: str, provider: Provider, token: str) -> str:
+    secrets = [token, provider.static_token or "", *(value for _, value in provider.headers)]
+    for secret in sorted(filter(None, secrets), key=len, reverse=True):
+        message = message.replace(secret, "[REDACTED]")
+    message = re.sub(r"(?i)Bearer\s+[^\s,;\"']+", "Bearer [REDACTED]", message)
+    message = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", message)
+    return " ".join(message.split())[:600]
+
+
+def http_error_message(error: HTTPError) -> str:
+    message = f"HTTP {error.code} {error.reason}"
+    try:
+        with error:
+            raw = error.read(65536)
+    except (OSError, HTTPException):
+        return message + ": error response interrupted"
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return message + (": non-JSON error response" if raw else "")
+    return message + (f": {api_error(payload)}" if isinstance(payload, dict) else "")
+
+
+def send_json(request: Request, timeout: float) -> tuple[int, dict[str, Any]]:
+    with urlopen(request, timeout=timeout) as response:
+        status = getattr(response, "status", None)
+        if status is None:
+            status = response.getcode()
+        status = int(status)
+        payload = json.loads(response.read())
+    if not isinstance(payload, dict):
+        raise ValueError("provider returned a non-object JSON response")
+    if payload.get("error"):
+        raise ValueError(api_error(payload))
+    return status, payload
+
+
+def fetch_available_models(provider: Provider, timeout: float = TIMEOUT_SECONDS) -> tuple[CheckResult, list[str]]:
+    started = time.monotonic()
+    token = ""
+    try:
+        token = resolve_token(provider)
+        request = Request(provider.base_url + "/models", headers=request_headers(provider, token))
+        status, payload = send_json(request, timeout)
+        entries = payload.get("data", payload.get("models", []))
+        if not isinstance(entries, list):
+            raise ValueError("unexpected models response shape")
+        model_ids = list(dict.fromkeys(
+            entry["id"] for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+        ))
+        if not model_ids:
+            return CheckResult(False, status, time.monotonic() - started, "provider listed no models"), []
+        return CheckResult(True, status, time.monotonic() - started), model_ids
+    except HTTPError as error:
+        message = safe_message(http_error_message(error), provider, token)
+        return CheckResult(False, error.code, time.monotonic() - started, message), []
+    except URLError as error:
+        reason = type(error.reason).__name__
+        return CheckResult(False, None, time.monotonic() - started, f"connection failed ({reason})"), []
+    except (OSError, HTTPException, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        message = str(error) if isinstance(error, (RuntimeError, ValueError)) else type(error).__name__
+        return CheckResult(False, None, time.monotonic() - started, safe_message(message, provider, token)), []
+
+
+def has_output_text(payload: dict[str, Any]) -> bool:
+    if isinstance(payload.get("output_text"), str) and payload["output_text"].strip():
+        return True
+    output = payload.get("output", [])
+    if not isinstance(output, list):
+        return False
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        content = item.get("content", [])
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "output_text"
+            and isinstance(part.get("text"), str) and bool(part["text"].strip())
+            for part in content
+        ):
+            return True
+    return False
+
+
+def validate_result(payload: dict[str, Any], chat: bool) -> None:
+    if payload.get("error"):
+        raise ValueError(api_error(payload))
+    if chat:
+        choices = payload.get("choices", [])
+        if isinstance(choices, list) and any(
+            isinstance(choice, dict) and choice.get("finish_reason") == "stop"
+            and isinstance(choice.get("message"), dict)
+            and isinstance(choice["message"].get("content"), str)
+            and choice["message"]["content"].strip() for choice in choices
+        ):
+            return
+    elif payload.get("status") == "completed" and has_output_text(payload):
+        return
+    raise ValueError("provider returned no completed text response")
+
+
+def stream_events(response, deadline: float):
+    """Decode SSE data records, including multiline data and a final unterminated record."""
+    data: list[str] = []
+    for raw in response:
+        if time.monotonic() > deadline:
+            raise TimeoutError("stream exceeded request timeout")
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+        elif not line and data:
+            record = "\n".join(data)
+            data = []
+            if record == "[DONE]":
+                return
+            yield json.loads(record)
+    if data and "\n".join(data) != "[DONE]":
+        yield json.loads("\n".join(data))
+
+
+def validate_stream(response, chat: bool, deadline: float) -> None:
+    has_text = False
+    chat_finished = False
+    for event in stream_events(response, deadline):
+        if not isinstance(event, dict):
+            raise ValueError("provider returned a non-object stream event")
+        kind = event.get("type")
+        if event.get("error") or kind == "error":
+            raise ValueError(api_error(event))
+        if kind in ("response.failed", "response.incomplete"):
+            result = event.get("response", {})
+            if isinstance(result, dict) and result.get("error"):
+                raise ValueError(api_error(result))
+            details = result.get("incomplete_details") if isinstance(result, dict) else None
+            reason = details.get("reason") if isinstance(details, dict) else None
+            raise ValueError(f"{kind}: {reason or 'generation did not complete'}")
+        if not chat:
+            if kind == "response.output_text.delta":
+                delta = event.get("delta")
+                has_text |= isinstance(delta, str) and bool(delta.strip())
+            if kind == "response.completed":
+                result = event.get("response", {})
+                if not isinstance(result, dict):
+                    raise ValueError("invalid completed response")
+                if result.get("error"):
+                    raise ValueError(api_error(result))
+                if result.get("status") != "completed":
+                    raise ValueError("provider returned no completed text response")
+                if not (has_text or has_output_text(result)):
+                    raise ValueError("completed response contained no text output")
+                return
+        else:
+            choices = event.get("choices", [])
+            if not isinstance(choices, list):
+                raise ValueError("invalid chat stream choices")
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    raise ValueError("invalid chat stream choice")
+                delta = choice.get("delta", {})
+                text = delta.get("content") if isinstance(delta, dict) else None
+                has_text |= isinstance(text, str) and bool(text.strip())
+                finish = choice.get("finish_reason")
+                if finish and finish != "stop":
+                    raise ValueError(f"chat generation did not complete: {finish}")
+                chat_finished |= finish == "stop"
+    if chat and chat_finished and has_text:
+        return
+    raise ValueError("stream ended without a completed text response")
+
+
+def probe_model(provider: Provider, model: str, prompt: str, timeout: float = TIMEOUT_SECONDS) -> CheckResult:
+    started = time.monotonic()
+    token = ""
+    status = None
+    try:
+        token = resolve_token(provider)
+        if provider.wire_api in ("chat", "chat_completions"):
+            endpoint = "/chat/completions"
+            body = {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": True}
+        elif provider.wire_api == "responses":
+            endpoint = "/responses"
+            body = {
+                "model": model,
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+                "stream": True,
+                "store": False,
+            }
+        else:
+            raise RuntimeError(f"unsupported wire_api {provider.wire_api}")
+
+        request = Request(
+            provider.base_url + endpoint,
+            data=json.dumps(body).encode(),
+            headers={**request_headers(provider, token), "Accept": "text/event-stream"},
+            method="POST",
+        )
+        with urlopen(request, timeout=timeout) as response:
+            status = int(response.status)
+            chat = provider.wire_api in ("chat", "chat_completions")
+            if "text/event-stream" in response.headers.get("Content-Type", "").lower():
+                validate_stream(response, chat, started + timeout)
+            else:
+                payload = json.load(response)
+                if not isinstance(payload, dict):
+                    raise ValueError("provider returned a non-object JSON response")
+                validate_result(payload, chat)
+        return CheckResult(True, status, time.monotonic() - started)
+    except HTTPError as error:
+        message = safe_message(http_error_message(error), provider, token)
+        return CheckResult(False, error.code, time.monotonic() - started, message)
+    except URLError as error:
+        reason = type(error.reason).__name__
+        return CheckResult(False, None, time.monotonic() - started, f"connection failed ({reason})")
+    except (OSError, HTTPException, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, TimeoutError):
+            message = f"timed out after {timeout:g}s"
+        else:
+            message = str(error) if isinstance(error, (RuntimeError, ValueError)) else type(error).__name__
+        return CheckResult(False, status, time.monotonic() - started, safe_message(message, provider, token))
+
+
+def positive_timeout(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a finite positive number")
+    return number
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    if argv and argv[0] == "aval":
+        parser = argparse.ArgumentParser(prog="codex-check aval", description="List models from each configured API provider.")
+        parser.add_argument("provider_arg", nargs="?", help="provider or aggregator name")
+        parser.add_argument("--provider", dest="provider_option", help="provider or aggregator name")
+        parser.add_argument("--timeout", type=positive_timeout, default=TIMEOUT_SECONDS, help="request timeout in seconds, default: %(default)s")
+        args = parser.parse_args(argv[1:])
+        if args.provider_arg and args.provider_option:
+            parser.error("give provider once, either positionally or with --provider")
+        args.command = "aval"
+        args.provider = args.provider_option or args.provider_arg
+        return args
+
+    parser = argparse.ArgumentParser(
+        prog="codex-check",
+        description="Check API-backed models configured in local Codex profiles.",
+        epilog='Examples: codex-check | codex-check gpt-6.1-sol jarvis "hi" | codex-check aval xingchi',
+    )
+    parser.add_argument("model_arg", nargs="?", help="model name; omitted to check all")
+    parser.add_argument("provider_arg", nargs="?", help="provider or aggregator name")
+    parser.add_argument("prompt_arg", nargs="?", help="prompt text, default: hi")
+    parser.add_argument("--model", dest="model_option", help="model name")
+    parser.add_argument("--provider", dest="provider_option", help="provider or aggregator name")
+    parser.add_argument("--prompt", dest="prompt_option", help="prompt text")
+    parser.add_argument("--timeout", type=positive_timeout, default=TIMEOUT_SECONDS, help="request timeout in seconds, default: %(default)s")
+    args = parser.parse_args(argv)
+    for positional, option, label in (
+        (args.model_arg, args.model_option, "model"),
+        (args.provider_arg, args.provider_option, "provider"),
+        (args.prompt_arg, args.prompt_option, "prompt"),
+    ):
+        if positional and option:
+            parser.error(f"give {label} once, either positionally or with --{label}")
+    args.command = "check"
+    args.model = args.model_option or args.model_arg
+    args.provider = args.provider_option or args.provider_arg
+    args.prompt = args.prompt_option or args.prompt_arg or DEFAULT_PROMPT
+    return args
+
+
+def select_providers(providers: list[Provider], query: str | None) -> list[Provider]:
+    selected = [provider for provider in providers if query is None or provider.matches(query)]
+    if query and not selected:
+        raise ValueError(f"no API provider matched {query!r}")
+    return selected
+
+
+def run_aval(providers: list[Provider], provider_filter: str | None, timeout: float = TIMEOUT_SECONDS) -> int:
+    selected = select_providers(providers, provider_filter)
+    failed = False
+    for provider in selected:
+        result, models = fetch_available_models(provider, timeout)
+        if result.ok:
+            print(f"[OK] {provider.label}: {len(models)} models, HTTP {result.status}")
+            for model in models:
+                print(f"  {model}")
+        else:
+            failed = True
+            print(f"[FAIL] {provider.label}: {result.error or 'request failed'}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def run_checks(providers: list[Provider], model_filter: str | None, provider_filter: str | None, prompt: str, timeout: float = TIMEOUT_SECONDS) -> int:
+    selected = select_providers([provider for provider in providers if provider.is_default], provider_filter)
+    targets = [(provider, model) for provider in selected for model in provider.model_ids]
+    if model_filter:
+        targets = [(provider, model) for provider, model in targets if model.casefold() == model_filter.casefold()]
+        if not targets:
+            raise ValueError(f"no configured API model matched {model_filter!r}")
+    if not targets:
+        raise ValueError("no configured API models found; run codex-check aval to inspect provider catalogs")
+
+    failed = False
+    for provider, model in targets:
+        result = probe_model(provider, model, prompt, timeout)
+        timing = f"{result.elapsed:.1f}s"
+        if result.ok:
+            print(f"[OK] {provider.label} {model}: completed text response, HTTP {result.status}, {timing}", flush=True)
+        else:
+            failed = True
+            suffix = f"HTTP {result.status}, " if result.status and not (result.error or "").startswith(f"HTTP {result.status}") else ""
+            print(f"[FAIL] {provider.label} {model}: {suffix}{result.error or 'request failed'}, {timing}", file=sys.stderr, flush=True)
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(list(sys.argv[1:] if argv is None else argv))
+    try:
+        providers = discover_providers()
+        if not providers:
+            raise ValueError("no API-backed Codex providers found in ~/.codex-* profiles")
+        if args.command == "aval":
+            return run_aval(providers, args.provider, args.timeout)
+        return run_checks(providers, args.model, args.provider, args.prompt, args.timeout)
+    except ValueError as error:
+        print(f"codex-check: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

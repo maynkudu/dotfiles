@@ -165,6 +165,24 @@ saves necessary private handoffs for an explicit source session/worktree.
 launches and releases only current ownership when work is finished.
 `agent-workflow-eval` checks deterministic workflow contracts.
 
+`codex-check` sends a short prompt to each model in configured API-backed Codex
+profiles. It skips OAuth-only profiles and defaults to `hi`. Use
+`codex-check MODEL PROVIDER "prompt"` to narrow a check, or
+`codex-check aval [PROVIDER]` to list models from each provider's `/models`
+endpoint. It reads credentials at runtime and never prints or stores them.
+Probes use streaming requests and require a completed text response. Failures
+include the provider's error code and message with credentials removed. The
+request timeout defaults to 90 seconds; use `--timeout SECONDS` to change it.
+Model checks include the configured default and review models even when the
+cached catalog omits them. A model listed by `aval` can still fail generation
+because of quota, account restrictions, or provider outages.
+
+```bash
+codex-check
+codex-check gpt-6.1-sol jarvis "hi"
+codex-check aval xingchi
+```
+
 Shared rules require feature-based commits when commits are authorized and
 explicit finalization of task-owned servers. Other active owners, user-kept
 previews and historical untracked servers remain protected. See
