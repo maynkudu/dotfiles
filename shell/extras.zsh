@@ -215,6 +215,7 @@ Small commands
   updateall      update everything    updateall -c   only list updates
   kudu           SSH servers, keys    kudu -l        list servers
   codex-check    test Codex models    codex-check -a print every result
+  t3-recovery    T3 chat recovery     t3-recovery status
 
 At the end of a command
   G text  filter    C  copy    L  pager    H  first lines    F  fuzzy filter
