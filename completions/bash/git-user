@@ -1,0 +1,10 @@
+_git_user_completions() {
+  local current="${COMP_WORDS[COMP_CWORD]}"
+  local config="${GIT_USER_CONFIG:-$HOME/.git-user-config}"
+  local profiles=""
+  if [[ -r "$config" ]]; then
+    profiles="$(sed -n 's/^\[\(.*\)\]$/\1/p' "$config")"
+  fi
+  COMPREPLY=( $(compgen -W "$profiles list show edit path help" -- "$current") )
+}
+complete -F _git_user_completions git-user

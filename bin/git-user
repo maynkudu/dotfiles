@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+#
+# git-user — switch the git identity used to author your commits
+#
+# Profiles live in ~/.git-user-config (INI style). Usage:
+#
+#   git-user                 show the active identity + available profiles
+#   git-user maynkudu        switch global git identity to the "maynkudu" profile
+#   git-user kitse --local   switch only the current repo to the "kitse" profile
+#   git-user list            list profiles
+#   git-user edit            open the config in $EDITOR
+#   git-user help            full help
+#
+# Because this script is named "git-user" and lives on your PATH, git also
+# picks it up as a subcommand, so `git user kitse` works identically.
+
+set -uo pipefail
+
+readonly PROGRAM=git-user
+
+# ---------------------------------------------------------------------------
+# config file discovery
+#   $GIT_USER_CONFIG wins, then ~/.git-user-config, then ~/git-user-config.
+#   If none exist we create ~/.git-user-config on first run.
+# ---------------------------------------------------------------------------
+readonly DEFAULT_CONFIG="$HOME/.git-user-config"
+readonly ALT_CONFIG="$HOME/git-user-config"
+
+pick_config() {
+	if [[ -n ${GIT_USER_CONFIG:-} ]]; then
+		printf '%s\n' "$GIT_USER_CONFIG"
+	elif [[ -f $DEFAULT_CONFIG ]]; then
+		printf '%s\n' "$DEFAULT_CONFIG"
+	elif [[ -f $ALT_CONFIG ]]; then
+		printf '%s\n' "$ALT_CONFIG"
+	else
+		printf '%s\n' "$DEFAULT_CONFIG"
+	fi
+}
+CONFIG="$(pick_config)"
+
+# ---------------------------------------------------------------------------
+# output helpers — colour only when stdout is a terminal
+# ---------------------------------------------------------------------------
+if [[ -t 1 && ${NO_COLOR:-} == "" ]]; then
+	C_RESET=$'\033[0m'
+	C_BOLD=$'\033[1m'
+	C_DIM=$'\033[2m'
+	C_RED=$'\033[31m'
+	C_GREEN=$'\033[32m'
+	C_YELLOW=$'\033[33m'
+	C_CYAN=$'\033[36m'
+else
+	C_RESET='' C_BOLD='' C_DIM='' C_RED='' C_GREEN='' C_YELLOW='' C_CYAN=''
+fi
+
+die() {
+	printf '%s%s:%s %s\n' "$C_RED" "$PROGRAM" "$C_RESET" "$1" >&2
+	exit "${2:-1}"
+}
+warn() { printf '%s%s:%s %s\n' "$C_YELLOW" "$PROGRAM" "$C_RESET" "$1" >&2; }
+
+trim() {
+	local s=$1
+	s="${s#"${s%%[![:space:]]*}"}"
+	s="${s%"${s##*[![:space:]]}"}"
+	printf '%s' "$s"
+}
+
+lower() { printf '%s' "${1,,}"; }
+
+# ---------------------------------------------------------------------------
+# seed a starter config the first time this runs
+# ---------------------------------------------------------------------------
+seed_config() {
+	local cur_name cur_email
+	cur_name="$(git config --global user.name 2>/dev/null || true)"
+	cur_email="$(git config --global user.email 2>/dev/null || true)"
+	[[ -n $cur_name ]] || cur_name="Maynkudu"
+	[[ -n $cur_email ]] || cur_email="you@example.com"
+
+	cat >"$CONFIG" <<EOF
+# git-user profiles
+#
+# One [section] per identity. Switch with:  git-user <profile>
+# Keys:
+#   name        required — commit author name
+#   email       required — commit author email
+#   signingkey  optional — GPG/SSH key; cleared automatically when a
+#                          profile does not define one
+#   gpgsign     optional — true/false, sets commit.gpgsign
+
+[maynkudu]
+name = $cur_name
+email = $cur_email
+
+[kitse]
+name = teamkitse
+email = CHANGEME@example.com
+EOF
+	chmod 600 "$CONFIG"
+	warn "created $CONFIG — edit it to fill in your real profile details"
+}
+
+require_config() {
+	[[ -f $CONFIG ]] || seed_config
+	[[ -r $CONFIG ]] || die "cannot read $CONFIG"
+}
+
+# ---------------------------------------------------------------------------
+# INI parsing
+# ---------------------------------------------------------------------------
+
+# list_profiles — print every section name, in file order
+list_profiles() {
+	local line sec
+	while IFS= read -r line || [[ -n $line ]]; do
+		line="${line%%[#;]*}"
+		line="$(trim "$line")"
+		if [[ $line =~ ^\[(.+)\]$ ]]; then
+			sec="$(trim "${BASH_REMATCH[1]}")"
+			[[ -n $sec ]] && printf '%s\n' "$sec"
+		fi
+	done <"$CONFIG"
+}
+
+# read_profile <wanted> — populate P_* globals. Section match is
+# case-insensitive so `git-user KITSE` works too.
+P_FOUND=0 P_SECTION='' P_NAME='' P_EMAIL='' P_SIGNINGKEY='' P_GPGSIGN=''
+read_profile() {
+	local want in_section=0 line sec key val
+	want="$(lower "$1")"
+	P_FOUND=0 P_SECTION='' P_NAME='' P_EMAIL='' P_SIGNINGKEY='' P_GPGSIGN=''
+
+	while IFS= read -r line || [[ -n $line ]]; do
+		line="${line%%[#;]*}"
+		line="$(trim "$line")"
+		[[ -z $line ]] && continue
+
+		if [[ $line =~ ^\[(.+)\]$ ]]; then
+			sec="$(trim "${BASH_REMATCH[1]}")"
+			if [[ "$(lower "$sec")" == "$want" ]]; then
+				in_section=1
+				P_FOUND=1
+				P_SECTION="$sec"
+			else
+				in_section=0
+			fi
+			continue
+		fi
+
+		((in_section)) || continue
+		[[ $line == *=* ]] || continue
+		key="$(lower "$(trim "${line%%=*}")")"
+		val="$(trim "${line#*=}")"
+
+		case $key in
+		name) P_NAME="$val" ;;
+		email) P_EMAIL="$val" ;;
+		signingkey | signing_key | key) P_SIGNINGKEY="$val" ;;
+		gpgsign | sign) P_GPGSIGN="$val" ;;
+		esac
+	done <"$CONFIG"
+}
+
+# ---------------------------------------------------------------------------
+# validation
+# ---------------------------------------------------------------------------
+looks_like_email() { [[ $1 == *@*.* && $1 != *[[:space:]]* ]]; }
+
+is_placeholder() {
+	local v
+	v="$(lower "$1")"
+	[[ $v == *changeme* || $v == *your-email* || $v == *you@example.com* || $v == *@example.com ]]
+}
+
+validate_profile() {
+	local p=$1
+	[[ -n $P_NAME ]] || die "profile '$p' has no \`name\` in $CONFIG"
+	[[ -n $P_EMAIL ]] || die "profile '$p' has no \`email\` in $CONFIG"
+
+	if is_placeholder "$P_EMAIL"; then
+		die "profile '$p' still has the placeholder email \`$P_EMAIL\`.
+       Edit it first:  $PROGRAM edit"
+	fi
+	looks_like_email "$P_EMAIL" ||
+		die "profile '$p' email \`$P_EMAIL\` does not look like an email address"
+}
+
+# ---------------------------------------------------------------------------
+# applying an identity
+# ---------------------------------------------------------------------------
+in_repo() { git rev-parse --git-dir >/dev/null 2>&1; }
+
+# set_or_unset <scope> <key> <value>
+set_or_unset() {
+	local scope=$1 key=$2 val=$3
+	if [[ -n $val ]]; then
+		git config "$scope" "$key" "$val"
+	else
+		git config "$scope" --unset-all "$key" 2>/dev/null || true
+	fi
+}
+
+apply_profile() {
+	local profile=$1 scope=$2 # scope: --global | --local
+	local where="globally"
+	[[ $scope == --local ]] && where="in $(git rev-parse --show-toplevel)"
+
+	git config "$scope" user.name "$P_NAME" ||
+		die "failed to write user.name (${scope#--} git config)"
+	git config "$scope" user.email "$P_EMAIL" ||
+		die "failed to write user.email (${scope#--} git config)"
+
+	# A stale signing key from a previous profile would silently sign commits
+	# with the wrong key, so always reconcile it with the new profile.
+	set_or_unset "$scope" user.signingkey "$P_SIGNINGKEY"
+	set_or_unset "$scope" commit.gpgsign "$P_GPGSIGN"
+
+	# Remember the active profile so `git-user show` can name it.
+	git config "$scope" gituser.profile "$P_SECTION" 2>/dev/null || true
+
+	printf '%s✓%s switched to %s%s%s %s\n' \
+		"$C_GREEN" "$C_RESET" "$C_BOLD" "$P_SECTION" "$C_RESET" "$where"
+	printf '  %sname %s %s\n' "$C_DIM" "$C_RESET" "$P_NAME"
+	printf '  %semail%s %s\n' "$C_DIM" "$C_RESET" "$P_EMAIL"
+	[[ -n $P_SIGNINGKEY ]] && printf '  %skey  %s %s\n' "$C_DIM" "$C_RESET" "$P_SIGNINGKEY"
+
+	if [[ $scope == --global ]] && in_repo; then
+		local l_name l_email
+		l_name="$(git config --local user.name 2>/dev/null || true)"
+		l_email="$(git config --local user.email 2>/dev/null || true)"
+		if [[ -n $l_name || -n $l_email ]]; then
+			warn "this repo has its own local identity (${l_name:-?} <${l_email:-?}>),
+       which overrides the global one. Use \`$PROGRAM $profile --local\` to change it."
+		fi
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+cmd_show() {
+	local g_name g_email g_prof
+	g_name="$(git config --global user.name 2>/dev/null || true)"
+	g_email="$(git config --global user.email 2>/dev/null || true)"
+	g_prof="$(git config --global gituser.profile 2>/dev/null || true)"
+
+	printf '%sglobal%s  %s <%s>%s\n' "$C_BOLD" "$C_RESET" \
+		"${g_name:-(unset)}" "${g_email:-(unset)}" \
+		"${g_prof:+  ${C_CYAN}[$g_prof]${C_RESET}}"
+
+	if in_repo; then
+		local l_name l_email l_prof
+		l_name="$(git config --local user.name 2>/dev/null || true)"
+		l_email="$(git config --local user.email 2>/dev/null || true)"
+		l_prof="$(git config --local gituser.profile 2>/dev/null || true)"
+		if [[ -n $l_name || -n $l_email ]]; then
+			printf '%srepo%s    %s <%s>%s\n' "$C_BOLD" "$C_RESET" \
+				"${l_name:-(unset)}" "${l_email:-(unset)}" \
+				"${l_prof:+  ${C_CYAN}[$l_prof]${C_RESET}}"
+			printf '        %s↑ this repo overrides the global identity%s\n' "$C_DIM" "$C_RESET"
+		else
+			printf '%srepo%s    %s(none — inherits global)%s\n' \
+				"$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
+		fi
+		printf '%seffective%s %s <%s>\n' "$C_BOLD" "$C_RESET" \
+			"$(git config user.name 2>/dev/null || echo '(unset)')" \
+			"$(git config user.email 2>/dev/null || echo '(unset)')"
+	fi
+}
+
+cmd_list() {
+	local profiles active_g active_l cur mark detail
+	mapfile -t profiles < <(list_profiles)
+	((${#profiles[@]})) || {
+		warn "no profiles defined in $CONFIG"
+		return 0
+	}
+
+	active_g="$(git config --global gituser.profile 2>/dev/null || true)"
+	active_l=''
+	in_repo && active_l="$(git config --local gituser.profile 2>/dev/null || true)"
+
+	printf '%sprofiles%s %s(%s)%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$CONFIG" "$C_RESET"
+	for cur in "${profiles[@]}"; do
+		read_profile "$cur"
+		mark='  '
+		[[ $cur == "$active_g" ]] && mark="${C_GREEN}* ${C_RESET}"
+		[[ -n $active_l && $cur == "$active_l" ]] && mark="${C_CYAN}L ${C_RESET}"
+
+		detail="${P_NAME:-?} <${P_EMAIL:-?}>"
+		if [[ -z $P_NAME || -z $P_EMAIL ]] || is_placeholder "${P_EMAIL:-}"; then
+			detail="$detail ${C_YELLOW}(needs editing)${C_RESET}"
+		fi
+		printf '%s%-14s %s%s%s\n' "$mark" "$cur" "$C_DIM" "$detail" "$C_RESET"
+	done
+	printf '\n%s* global   L local to this repo%s\n' "$C_DIM" "$C_RESET"
+}
+
+cmd_edit() {
+	local ed=${VISUAL:-${EDITOR:-}}
+	if [[ -z $ed ]]; then
+		for c in nvim vim nano vi; do
+			command -v "$c" >/dev/null 2>&1 && {
+				ed=$c
+				break
+			}
+		done
+	fi
+	[[ -n $ed ]] || die "no editor found — set \$EDITOR, or edit $CONFIG by hand"
+	"$ed" "$CONFIG"
+}
+
+cmd_help() {
+	cat <<EOF
+${C_BOLD}$PROGRAM${C_RESET} — switch the git identity that authors your commits
+
+${C_BOLD}USAGE${C_RESET}
+  $PROGRAM                      show active identity and profiles
+  $PROGRAM <profile>            switch global git identity
+  $PROGRAM <profile> --local    switch only the current repo
+  $PROGRAM list                 list profiles (* = active globally)
+  $PROGRAM show                 show current identity
+  $PROGRAM edit                 open the config in \$EDITOR
+  $PROGRAM path                 print the config file path
+  $PROGRAM help                 this text
+
+${C_BOLD}OPTIONS${C_RESET}
+  --local, -r   write to the current repository only (.git/config)
+  --global, -g  write to ~/.gitconfig  (default)
+
+${C_BOLD}CONFIG${C_RESET}  $CONFIG
+
+  [maynkudu]
+  name  = Maynkudu
+  email = you@example.com
+
+  [kitse]
+  name  = teamkitse
+  email = you@kitse.example
+  # signingkey = ABC123        optional, cleared for profiles without one
+  # gpgsign    = true          optional
+
+${C_BOLD}NOTES${C_RESET}
+  • \`git user <profile>\` also works — git finds this script on your PATH.
+  • A repo-local identity always beats the global one; $PROGRAM warns you
+    when that would make a global switch have no effect.
+  • Switching affects ${C_BOLD}future${C_RESET} commits. To re-author the most recent
+    commit after switching:  git commit --amend --reset-author --no-edit
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# argument parsing
+# ---------------------------------------------------------------------------
+main() {
+	local scope='' profile='' arg
+	local -a rest=()
+
+	while (($#)); do
+		arg=$1
+		case $arg in
+		--local | -r | --repo) scope=--local ;;
+		--global | -g) scope=--global ;;
+		-h | --help | help) cmd_help; return 0 ;;
+		-V | --version) printf '%s 1.0.0\n' "$PROGRAM"; return 0 ;;
+		--) shift; rest+=("$@"); break ;;
+		-*) die "unknown option: $arg  (try \`$PROGRAM help\`)" ;;
+		*) rest+=("$arg") ;;
+		esac
+		shift
+	done
+
+	require_config
+
+	if ((${#rest[@]} == 0)); then
+		cmd_show
+		printf '\n'
+		cmd_list
+		return 0
+	fi
+
+	((${#rest[@]} == 1)) ||
+		die "expected one profile name, got ${#rest[@]}: ${rest[*]}"
+
+	profile=${rest[0]}
+	case "$(lower "$profile")" in
+	list | ls | profiles) cmd_list; return 0 ;;
+	show | current | status | who) cmd_show; return 0 ;;
+	edit | config) cmd_edit; return 0 ;;
+	path | which) printf '%s\n' "$CONFIG"; return 0 ;;
+	esac
+
+	read_profile "$profile"
+	if ((!P_FOUND)); then
+		printf '%s%s:%s no profile named %s%s%s in %s\n' \
+			"$C_RED" "$PROGRAM" "$C_RESET" "$C_BOLD" "$profile" "$C_RESET" "$CONFIG" >&2
+		printf '\n' >&2
+		cmd_list >&2
+		exit 1
+	fi
+
+	validate_profile "$profile"
+
+	# Default scope: global. --local requires being inside a repository.
+	if [[ -z $scope ]]; then
+		scope=--global
+	elif [[ $scope == --local ]] && ! in_repo; then
+		die "--local needs to be run inside a git repository"
+	fi
+
+	apply_profile "$profile" "$scope"
+}
+
+main "$@"

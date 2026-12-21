@@ -1,0 +1,34 @@
+#compdef git-user
+
+_git_user_profiles() {
+  local config="${GIT_USER_CONFIG:-}"
+  if [[ -z "$config" ]]; then
+    if [[ -f "$HOME/.git-user-config" ]]; then
+      config="$HOME/.git-user-config"
+    elif [[ -f "$HOME/git-user-config" ]]; then
+      config="$HOME/git-user-config"
+    fi
+  fi
+  [[ -r "$config" ]] || return 0
+  sed -nE 's/^[[:space:]]*\[([^]]+)\][[:space:]]*$/\1/p' "$config"
+}
+
+_git-user() {
+  local -a profiles
+  profiles=("${(@f)$(_git_user_profiles)}")
+
+  if (( CURRENT == 2 )); then
+    _describe 'git identity profile' profiles
+    _values 'command' list show edit path help
+  fi
+
+  _arguments -s \
+    '(-r --local)-r[apply to current repo only]' \
+    '(-r --local)--local[apply to current repo only]' \
+    '(-g --global)-g[apply globally (default)]' \
+    '(-g --global)--global[apply globally (default)]' \
+    '(-h --help)-h[show help]' \
+    '(-h --help)--help[show help]'
+}
+
+_git-user "$@"

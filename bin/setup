@@ -165,7 +165,7 @@ def main():
                     wrapper.chmod(0o755)
         else:
             print(f'keep existing {wrapper}')
-        for command in ('blank', 'usage', 'codex-check'):
+        for command in ('blank', 'usage', 'codex-check', 'git-user'):
             link(ROOT / 'bin' / command, home / '.local/bin' / command)
 
     if 'skills' in phases:
