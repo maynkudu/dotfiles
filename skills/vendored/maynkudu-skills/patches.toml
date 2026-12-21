@@ -554,6 +554,13 @@ marker = "## Local dotfiles integration"
 reason = "Preserve local permissions, tool routing, source attribution and licensing."
 
 [[patch]]
+skill = "aaa-realism-persistence"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
 skill = "animate-3d-construction"
 op = "append"
 file = "appends/local-usage.md"
@@ -750,6 +757,13 @@ marker = "## Local dotfiles integration"
 reason = "Preserve local permissions, tool routing, source attribution and licensing."
 
 [[patch]]
+skill = "character-rig"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
 skill = "character-turnaround-sheet"
 op = "append"
 file = "appends/local-usage.md"
@@ -792,7 +806,21 @@ marker = "## Local dotfiles integration"
 reason = "Preserve local permissions, tool routing, source attribution and licensing."
 
 [[patch]]
+skill = "game-bosses"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
 skill = "game-dev-character-model"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
+skill = "game-vfx"
 op = "append"
 file = "appends/local-usage.md"
 marker = "## Local dotfiles integration"
@@ -841,6 +869,13 @@ marker = "## Local dotfiles integration"
 reason = "Preserve local permissions, tool routing, source attribution and licensing."
 
 [[patch]]
+skill = "procedural-dungeons"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
 skill = "ship-web-games"
 op = "append"
 file = "appends/local-usage.md"
@@ -870,6 +905,13 @@ reason = "Preserve local permissions, tool routing, source attribution and licen
 
 [[patch]]
 skill = "tune-enemy-ai"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
+skill = "video-to-animations"
 op = "append"
 file = "appends/local-usage.md"
 marker = "## Local dotfiles integration"
@@ -1205,7 +1247,21 @@ marker = "## Local dotfiles integration"
 reason = "Preserve local permissions, tool routing, source attribution and licensing."
 
 [[patch]]
+skill = "plan-youtube-tutorial"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
 skill = "project-to-tutorial-film"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
+skill = "review-video-scenes"
 op = "append"
 file = "appends/local-usage.md"
 marker = "## Local dotfiles integration"
@@ -2095,6 +2151,13 @@ reason = "Preserve local permissions, tool routing, source attribution and licen
 
 [[patch]]
 skill = "webgl-laser"
+op = "append"
+file = "appends/local-usage.md"
+marker = "## Local dotfiles integration"
+reason = "Preserve local permissions, tool routing, source attribution and licensing."
+
+[[patch]]
+skill = "create-project-history"
 op = "append"
 file = "appends/local-usage.md"
 marker = "## Local dotfiles integration"

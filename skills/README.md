@@ -99,7 +99,7 @@ It is not the installer input. The lock file records missing upstream names.
 The public collection below replaces the old private design catalog in
 `router-design`; unavailable historical names remain in the historical inventory.
 
-All 277 skills from [maynkudu/Skills](https://github.com/maynkudu/Skills) are pinned
+All 310 skills from [maynkudu/Skills](https://github.com/maynkudu/Skills) are pinned
 in `sources.lock.json`. The collection covers web design, Three.js, game systems
 and combat, illustration, UI, media, procedural films, editing, workflow and macOS.
 The [usage catalog](reference/skill-library.md) lists every skill's specific trigger.

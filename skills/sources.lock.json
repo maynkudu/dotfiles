@@ -488,7 +488,7 @@
     },
     {
       "repo": "maynkudu/Skills",
-      "ref": "f83641b8d988b3fb63e20365fd3d47d9cb29dbb7",
+      "ref": "e822e1e038c94172ed35ecf986c81249795bb7a8",
       "skills": [
         {
           "name": "3d-cloth-material",
@@ -840,6 +840,10 @@
           "path": "agent-skills/game-combat/water-crystal-skill-vfx"
         },
         {
+          "name": "aaa-realism-persistence",
+          "path": "agent-skills/game-development/aaa-realism-persistence"
+        },
+        {
           "name": "animate-3d-construction",
           "path": "agent-skills/game-development/animate-3d-construction"
         },
@@ -958,6 +962,10 @@
           "path": "agent-skills/game-development/build-wayfinder-hud"
         },
         {
+          "name": "character-rig",
+          "path": "agent-skills/game-development/character-rig"
+        },
+        {
           "name": "character-turnaround-sheet",
           "path": "agent-skills/game-development/character-turnaround-sheet"
         },
@@ -982,8 +990,16 @@
           "path": "agent-skills/game-development/design-glass-game-hud"
         },
         {
+          "name": "game-bosses",
+          "path": "agent-skills/game-development/game-bosses"
+        },
+        {
           "name": "game-dev-character-model",
           "path": "agent-skills/game-development/game-dev-character-model"
+        },
+        {
+          "name": "game-vfx",
+          "path": "agent-skills/game-development/game-vfx"
         },
         {
           "name": "image-to-3d-character",
@@ -1010,6 +1026,10 @@
           "path": "agent-skills/game-development/pixel-game-shaders"
         },
         {
+          "name": "procedural-dungeons",
+          "path": "agent-skills/game-development/procedural-dungeons"
+        },
+        {
           "name": "ship-web-games",
           "path": "agent-skills/game-development/ship-web-games"
         },
@@ -1028,6 +1048,10 @@
         {
           "name": "tune-enemy-ai",
           "path": "agent-skills/game-development/tune-enemy-ai"
+        },
+        {
+          "name": "video-to-animations",
+          "path": "agent-skills/game-development/video-to-animations"
         },
         {
           "name": "illustration-bold-pop",
@@ -1284,6 +1308,10 @@
           ]
         },
         {
+          "name": "plan-youtube-tutorial",
+          "path": "agent-skills/video-editing/plan-youtube-tutorial"
+        },
+        {
           "name": "project-to-tutorial-film",
           "path": "agent-skills/video-editing/project-to-tutorial-film",
           "executables": [
@@ -1294,6 +1322,10 @@
             "starter/pod/p.sh",
             "starter/pod/send.sh"
           ]
+        },
+        {
+          "name": "review-video-scenes",
+          "path": "agent-skills/video-editing/review-video-scenes"
         },
         {
           "name": "room-short-9x16",
@@ -1804,6 +1836,10 @@
         {
           "name": "webgl-laser",
           "path": "agent-skills/web-design/webgl-laser"
+        },
+        {
+          "name": "create-project-history",
+          "path": "agent-skills/workflow/create-project-history"
         },
         {
           "name": "release-threeui-demo",
