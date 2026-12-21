@@ -324,9 +324,13 @@ history file, and ignores duplicate or leading-space history entries. It loads
 fnm, Starship, and Zoxide when installed.
 
 Zsh enables completion, shared history, Emacs-style key bindings, and changing
-directory by typing a directory name. It loads fnm, Starship, Zoxide,
-zsh-autosuggestions, and zsh-syntax-highlighting when available. It includes a
-simple fallback prompt and a double-Tab autosuggestion binding when supported.
+directory by typing a directory name. It loads fnm, Starship, Zoxide, fzf-tab,
+zsh-completions, zsh-autosuggestions, and zsh-syntax-highlighting when available.
+It includes a simple fallback prompt. Ctrl+Space accepts an autosuggestion.
+
+[shell/extras.zsh](shell/extras.zsh) adds key bindings, fuzzy pickers, and small
+commands. Run `zhelp` to list them. Standalone `G`, `C`, `L`, `H`, and `F` are global
+aliases, so quote them when you mean the letter.
 
 `~/.bashrc.local` and `~/.zshrc.local` load at the end of the corresponding
 dotfiles integration. Put machine-specific shell overrides there. The shared

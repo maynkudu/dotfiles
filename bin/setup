@@ -141,10 +141,11 @@ def main():
                     chrome.write_text(source.replace(flag, ''))
         if not shutil.which('fnm', path=env['PATH']):
             run(['cargo', 'install', 'fnm', '--locked', '--root', home / '.local'])
-        for plugin in ('zsh-autosuggestions', 'zsh-syntax-highlighting'):
-            dest = home / '.local/share/dotfiles/zsh' / plugin
+        for repo in ('zsh-users/zsh-autosuggestions', 'zsh-users/zsh-syntax-highlighting',
+                     'zsh-users/zsh-completions', 'Aloxaf/fzf-tab'):
+            dest = home / '.local/share/dotfiles/zsh' / repo.split('/')[1]
             if not dest.exists():
-                run(['git', 'clone', '--depth', '1', f'https://github.com/zsh-users/{plugin}.git', dest])
+                run(['git', 'clone', '--depth', '1', f'https://github.com/{repo}.git', dest])
         # Libraries stay in a dedicated environment, outside Arch's system Python.
         docenv = home / '.local/share/dotfiles/documents'
         if not (docenv / 'bin/python').exists():
