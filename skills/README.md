@@ -96,8 +96,28 @@ repository access. Detected profiles receive links to the shared collection.
 
 `manifest.toml` is the historical inventory, including unavailable private skills.
 It is not the installer input. The lock file records missing upstream names.
-`router-design` retains the private catalog as optional leads and checks availability;
-its entries are not claims that those skills are installed.
+The public collection below replaces the old private design catalog in
+`router-design`; unavailable historical names remain in the historical inventory.
+
+All 277 skills from [maynkudu/Skills](https://github.com/maynkudu/Skills) are pinned
+in `sources.lock.json`. The collection covers web design, Three.js, game systems
+and combat, illustration, UI, media, procedural films, editing, workflow and macOS.
+The [usage catalog](reference/skill-library.md) lists every skill's specific trigger.
+The local [router](skills/router-design/SKILL.md) supplies task examples. Each skill
+also remains independently discoverable through its native description.
+
+The source instructions are Meng To's MIT-licensed work. Setup preserves bundled
+assets and licenses, restores declared executable bits and appends local host and
+permission guidance. Upstream automatic release and standing-rule assumptions do
+not grant authority here. Host-specific tools and private services are checked when
+needed; installing the collection does not install or run them.
+
+To update this source deliberately, check out the intended revision and review it,
+then run `python3 skills/bin/sync-skill-library /path/to/Skills` followed by
+`python3 bin/setup --skills`. The generator refreshes the pin, complete usage
+catalog, license and local patch declarations together. Existing skill copies are
+retained by setup, so inspect and replace only reviewed upstream copies when
+updating an already installed revision.
 
 The bundled `animation-fundamentals` recipes and `aryan-voice` examples work without
 access to the original private design collection. Historical prompt audits in
